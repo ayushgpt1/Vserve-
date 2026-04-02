@@ -1,0 +1,33 @@
+# Environment variables
+.env
+.env.*
+
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+
+# Node
+node_modules/
+**/node_modules/
+
+# Logs
+*.log
+
+# Build files
+dist/
+build/
+coverage/
+
+# System files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Secrets
+firebase-key.json

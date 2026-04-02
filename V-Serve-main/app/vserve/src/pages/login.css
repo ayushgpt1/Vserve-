@@ -1,0 +1,211 @@
+.auth-container {
+  display: flex;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.auth-container body {
+  font-family: 'Inter', sans-serif;
+}
+
+/* LEFT */
+.auth-container .auth-left {
+  flex: 1;
+  padding: 60px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  background: #f9fafb;
+  color: #111827;   /* force strong text color */
+}
+
+.auth-container .auth-form {
+  width: 420px;
+  margin-left: 80px;   /* shift left like design */
+  max-width: 450px;
+}
+
+.auth-container .auth-form h2 {
+  margin-bottom: 6px;
+  color: #111827;
+  font-weight: 700;
+  font-size: 24px;
+}
+
+.auth-container .auth-form p {
+  margin-bottom: 20px;
+  color: #6b7280;
+  font-size: 14px;
+}
+
+.auth-container .error-box {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #dc2626;
+  padding: 10px;
+  border-radius: 8px;
+  text-align: center;
+  margin-bottom: 15px;
+  font-size: 14px;
+}
+
+.auth-container .google-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid #e5e7eb;
+  background: white;
+  color: #111827;
+  font-weight: 500;
+}
+
+.auth-container .divider {
+  text-align: center;
+  margin: 20px 0;
+  color: #9ca3af;
+  font-size: 12px;
+  position: relative;
+}
+
+.auth-container .divider::before,
+.auth-container .divider::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  width: 40%;
+  height: 1px;
+  background: #e5e7eb;
+}
+
+.auth-container .divider::before {
+  left: 0;
+}
+
+.auth-container .divider::after {
+  right: 0;
+}
+
+.auth-container .row {
+  display: flex;
+  gap: 10px;
+}
+
+.auth-container label {
+  font-size: 13px;
+  color: #374151;
+  margin-bottom: 5px;
+  display: block;
+}
+
+.auth-container .input-group {
+  display: flex;
+  align-items: center;
+  background: #f9fafb;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-bottom: 16px;
+}
+
+.auth-container .input-group:focus-within {
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.2);
+}
+
+.auth-container .input-group span {
+  margin-right: 8px;
+  font-size: 14px;
+  color: #9ca3af;
+}
+
+.auth-container .input-group input {
+  border: none;
+  outline: none;
+  background: transparent;
+  flex: 1;
+  font-size: 14px;
+  color: #111827;
+}
+
+.auth-container .eye {
+  cursor: pointer;
+}
+
+.auth-container input {
+  width: 100%;
+  padding: 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid #d1d5db;
+  background: white !important;
+  color: #111827 !important;
+  font-size: 14px;
+}
+
+.auth-container input::placeholder {
+  color: #9ca3af;
+}
+
+.auth-container input:focus {
+  outline: none;
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.2);
+}
+
+.auth-container .submit-btn {
+  width: 100%;
+  padding: 12px;
+  border-radius: 12px;
+  background: #7cc0d8;
+  color: white;
+  border: none;
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.auth-container .toggle {
+  margin-top: 15px;
+}
+
+.auth-container .toggle span {
+  color: #4fa3c7;
+  cursor: pointer;
+  font-weight: bold;
+}
+
+/* RIGHT */
+.auth-container .auth-right {
+  flex: 1;
+  background: url("/download.jpg") center/cover no-repeat;
+  position: relative;
+}
+
+.auth-container .overlay {
+  height: 100%;
+  background: rgba(37, 99, 235, 0.75); /* smoother blue */
+  color: white;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 60px;
+}
+
+.auth-container .overlay h2 {
+  font-size: 32px;
+  font-weight: 600;
+}
+
+.auth-container .overlay p {
+  margin-top: 10px;
+  color: #e5e7eb;
+}
+
+.auth-container .auth-left,
+.auth-container .auth-right {
+  width: 50%;
+}
