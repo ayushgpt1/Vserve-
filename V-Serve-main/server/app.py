@@ -2,8 +2,7 @@ import os
 import json
 import logging
 import requests
-import firebase_admin
-from firebase_admin import credentials, auth, firestore
+import re
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from langchain_groq import ChatGroq
@@ -12,9 +11,9 @@ from dotenv import load_dotenv
 from langchain_core.messages import AIMessage
 from sentence_transformers import SentenceTransformer
 from pinecone import Pinecone, ServerlessSpec
-import re
 from apscheduler.schedulers.background import BackgroundScheduler
 from datetime import datetime, timedelta
+from supabase import create_client, Client
 
 # Load environment variables
 load_dotenv()
@@ -26,24 +25,16 @@ logger = logging.getLogger(__name__)
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "http://localhost:5173"}}, supports_credentials=True)
 
-# Initialize Firebase
-try:
-    cred = credentials.Certificate("server/firebase-key.json")
-    firebase_admin.initialize_app(cred)
-    db = firestore.client()
-except Exception as e:
-    logger.error(f"Error initializing Firebase: {str(e)}")
-    raise
+# Initialize Supabase (service role key — bypasses RLS for backend operations)
+supabase_url = os.getenv("SUPABASE_URL")
+supabase_service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+supabase: Client = create_client(supabase_url, supabase_service_key)
 
 # Initialize Chat Model
-try:
-    llm = ChatGroq(
-        model=os.getenv("GROQ_MODEL", "qwen/qwen3-32b"),
-        api_key=os.getenv("GROQ_API_KEY")
-    )
-except Exception as e:
-    logger.error(f"Error initializing ChatGroq model: {str(e)}")
-    raise
+llm = ChatGroq(
+    model=os.getenv("GROQ_MODEL", "qwen/qwen3-32b"),
+    api_key=os.getenv("GROQ_API_KEY")
+)
 
 # Define AI chat prompts
 system_msg_template = SystemMessagePromptTemplate.from_template(
@@ -59,7 +50,7 @@ Essential Guidelines:
    - Once user provides details, confirm them: "I have your details as: First Name: [First Name], Last Name: [Last Name], Address: [Address], Contact Number: [Contact Number]. Would you like to make any changes?"
    - If the user says no or does not want changes (e.g., "No", "Looks good", "Correct"), proceed to the next step.
    - If the user wants to change details, prompt for updated information.
-   - After confirming details, ask for their preferred service time: "Please provide your preferred time for the service (e.g., 2026-04-25 10:00 AM, tomorrow 12 pm, 15th april at 10:15,etc)." 
+   - After confirming details, ask for their preferred service time: "Please provide your preferred time for the service (e.g., 2026-04-25 10:00 AM, tomorrow 12 pm, 15th april at 10:15,etc)."
    - Once all details are confirmed, create the ticket with an appropriate issue title based on the issue type:
      - Use "Repair" for fixing-related issues (e.g., "My laptop won't turn on").
      - Use "Product Exchange" for exchange or defective product issues (e.g., "My phone is defective").
@@ -109,7 +100,7 @@ prompt_template = ChatPromptTemplate.from_messages([
     human_msg_template
 ])
 
-# In-memory chat history and last interaction timestamps
+# In-memory chat history and last interaction timestamps (LLM context only)
 chat_history = {}
 last_interaction = {}
 ticket_details = {}
@@ -117,13 +108,13 @@ ticket_details = {}
 def extract_user_details_from_text(text):
     """Extract user details from text using regex patterns."""
     details = {}
-    
+
     # Try various patterns for name
     name_patterns = [
         r'(?:name is|i\'m|im|i am)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)',
         r'First Name:\s*([^,\n]+)',
     ]
-    
+
     for pattern in name_patterns:
         match = re.search(pattern, text, re.IGNORECASE)
         if match:
@@ -135,44 +126,44 @@ def extract_user_details_from_text(text):
             elif len(name_parts) == 1:
                 details['first_name'] = name_parts[0]
             break
-    
+
     # Try to extract last name separately if not found
     if 'last_name' not in details:
         last_name_match = re.search(r'Last Name:\s*([^,\n]+)', text, re.IGNORECASE)
         if last_name_match:
             details['last_name'] = last_name_match.group(1).strip()
-    
+
     # Extract address
     address_patterns = [
         r'(?:address is|live at|living at)\s+([^,\n]+(?:,\s*[^,\n]+)?)',
         r'Address:\s*([^,\n]+)',
     ]
-    
+
     for pattern in address_patterns:
         match = re.search(pattern, text, re.IGNORECASE)
         if match:
             details['address'] = match.group(1).strip()
             break
-    
+
     # Extract contact number
     contact_patterns = [
         r'(?:contact|contact number|number|phone|phone number)(?:\s+is|\s+:)?\s*(\d[\d\s\-\(\)]{7,})',
         r'Contact Number:\s*([^,\n]+)',
     ]
-    
+
     for pattern in contact_patterns:
         match = re.search(pattern, text, re.IGNORECASE)
         if match:
             details['contact_no'] = re.sub(r'[\s\-\(\)]', '', match.group(1).strip())
             break
-    
+
     logger.info(f"Extracted details from text: {details}")
     return details
 
 def extract_details_from_llm_response(response_text):
     """Extract confirmed user details from LLM response."""
     details = {}
-    
+
     # Look for the confirmation pattern
     patterns = {
         'first_name': r'First Name:\s*([^,\n]+?)(?:,|\.|\s+Last)',
@@ -180,7 +171,7 @@ def extract_details_from_llm_response(response_text):
         'address': r'Address:\s*([^,\n]+?)(?:,|\.|\s+Contact)',
         'contact_no': r'Contact Number:\s*([^,\n\.]+)',
     }
-    
+
     for key, pattern in patterns.items():
         match = re.search(pattern, response_text, re.IGNORECASE)
         if match:
@@ -188,7 +179,7 @@ def extract_details_from_llm_response(response_text):
             # Remove placeholder markers if any
             if not value.startswith('[') and not value.endswith(']'):
                 details[key] = value
-    
+
     logger.info(f"Extracted details from LLM response: {details}")
     return details
 
@@ -210,8 +201,8 @@ def save_to_history(username, message, needs_details=False, needs_time=False, ne
         }
     logger.info(f"Updated ticket_details for {username}: {ticket_details.get(username)}")
 
-# Firebase Authentication Middleware
-def firebase_auth_required(f):
+# Supabase Authentication Middleware (replaces firebase_auth_required)
+def supabase_auth_required(f):
     from functools import wraps
     @wraps(f)
     def decorated_function(*args, **kwargs):
@@ -219,33 +210,41 @@ def firebase_auth_required(f):
         if not auth_header or not auth_header.startswith("Bearer "):
             return jsonify({"error": "Missing or invalid token"}), 401
         try:
-            id_token = auth_header.split("Bearer ")[1]
-            decoded_token = auth.verify_id_token(id_token)
-            request.user = decoded_token
+            access_token = auth_header.split("Bearer ")[1]
+            response = supabase.auth.get_user(access_token)
+            user = response.user
+            if not user:
+                return jsonify({"error": "Invalid token"}), 401
+            request.user = user
         except Exception as e:
             return jsonify({"error": str(e)}), 401
         return f(*args, **kwargs)
     return decorated_function
 
-# Initialize Pinecone
+# Initialize Pinecone (graceful degradation if unavailable)
 try:
     embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
     pc = Pinecone(api_key=os.getenv("PINECONE_API_KEY"))
-    index_name = "test3"
+    index_name = os.getenv("PINECONE_INDEX_NAME", "test3")
     if index_name not in pc.list_indexes().names():
         pc.create_index(
-            name=index_name, 
+            name=index_name,
             dimension=384,
             metric='euclidean',
             spec=ServerlessSpec(cloud='aws', region='us-west-2')
         )
     index = pc.Index(index_name)
+    logger.info("Pinecone initialized successfully")
 except Exception as e:
-    logger.error(f"Error initializing Pinecone or SentenceTransformer: {str(e)}")
-    raise
+    logger.warning(f"Pinecone initialization failed (continuing without vector context): {str(e)}")
+    embedding_model = None
+    index = None
 
 def find_match(input_text):
     """Retrieve the most relevant context from Pinecone."""
+    if index is None or embedding_model is None:
+        logger.warning("Pinecone not available; returning no context")
+        return "No relevant context found."
     try:
         input_embedding = embedding_model.encode(input_text).tolist()
         logger.info(f"Querying Pinecone with embedding of length: {len(input_embedding)}")
@@ -258,11 +257,11 @@ def find_match(input_text):
             return "No relevant context found."
     except Exception as e:
         logger.error(f"Error in find_match: {str(e)}")
-        raise
+        return "No relevant context found."
 
 # Chat endpoint with ticket flagging
 @app.route('/chat', methods=['POST'])
-@firebase_auth_required
+@supabase_auth_required
 def chat():
     try:
         data = request.get_json()
@@ -272,7 +271,7 @@ def chat():
         if not query:
             return jsonify({"error": "Query is required"}), 400
         context = find_match(query)
-        user_id = request.user["uid"]
+        user_id = request.user.id
         history = chat_history.get(user_id, [])
         formatted_history = []
         for msg in history:
@@ -289,7 +288,7 @@ def chat():
         if isinstance(response, AIMessage):
             response = response.content
 
-        # Remove <think> sections
+        # Remove think sections
         think_pattern = r'<think\b[^>]*>.*?</think>'
         removed_content = re.findall(think_pattern, response, re.DOTALL)
         if removed_content:
@@ -307,14 +306,14 @@ def chat():
         if needs_details:
             logger.info(f"Entering needs_details block for query: {query}")
             response = response.replace('<needs_details>', '').strip()
-            
-            # FIXED: First try to extract details from the LLM response
+
+            # First try to extract details from the LLM response
             extracted_from_llm = extract_details_from_llm_response(response)
-            
+
             # If LLM didn't provide structured details, try extracting from user's query
             if not extracted_from_llm or len(extracted_from_llm) < 3:
                 extracted_from_llm = extract_user_details_from_text(query)
-            
+
             # Determine issue title based on query
             issue_title = "General Issue"
             if any(keyword in query.lower() for keyword in ["fix", "repair", "won't turn on", "broken", "not working"]):
@@ -325,34 +324,36 @@ def chat():
                 issue_title = "Technical Support"
             elif any(keyword in query.lower() for keyword in ["bill", "charge", "payment", "billing"]):
                 issue_title = "Billing Inquiry"
-            
-            # Try to get from Firestore as fallback
-            user_ref = db.collection("chat_saves").document(user_id)
-            user_doc = user_ref.get()
-            
-            firestore_data = {}
-            if user_doc.exists:
-                user_data = user_doc.to_dict()
-                logger.info(f"Fetched user data for {user_id}: {user_data}")
-                firestore_data = {
-                    "first_name": user_data.get("firstName", ""),
-                    "last_name": user_data.get("lastName", ""),
-                    "address": user_data.get("address", ""),
-                    "contact_no": user_data.get("contactNo", ""),
-                }
-            
-            # Merge: Prefer extracted data, fallback to Firestore, then Unknown
+
+            # Try to get profile from Supabase as fallback
+            profile_data = {}
+            try:
+                profile_response = supabase.table("profiles").select("*").eq("id", user_id).execute()
+                if profile_response.data:
+                    profile_data = profile_response.data[0]
+                    logger.info(f"Fetched profile data for {user_id}: {profile_data}")
+            except Exception as e:
+                logger.error(f"Error fetching profile from Supabase: {str(e)}")
+
+            supabase_data = {
+                "first_name": profile_data.get("first_name", ""),
+                "last_name": profile_data.get("last_name", ""),
+                "address": profile_data.get("address", ""),
+                "contact_no": profile_data.get("contact_no", ""),
+            }
+
+            # Merge: Prefer extracted data, fallback to Supabase, then Unknown
             ticket_info = {
-                "first_name": extracted_from_llm.get("first_name") or firestore_data.get("first_name") or "Unknown First Name",
-                "last_name": extracted_from_llm.get("last_name") or firestore_data.get("last_name") or "Unknown Last Name",
-                "address": extracted_from_llm.get("address") or firestore_data.get("address") or "Unknown Address",
-                "contact_no": extracted_from_llm.get("contact_no") or firestore_data.get("contact_no") or "Unknown Contact Number",
+                "first_name": extracted_from_llm.get("first_name") or supabase_data.get("first_name") or "Unknown First Name",
+                "last_name": extracted_from_llm.get("last_name") or supabase_data.get("last_name") or "Unknown Last Name",
+                "address": extracted_from_llm.get("address") or supabase_data.get("address") or "Unknown Address",
+                "contact_no": extracted_from_llm.get("contact_no") or supabase_data.get("contact_no") or "Unknown Contact Number",
                 "issue_title": issue_title,
                 "issue_description": "Temporary description"
             }
-            
+
             logger.info(f"Final ticket_info: {ticket_info}")
-            
+
             save_to_history(user_id, {"role": "user", "content": query}, needs_details=True, ticket_info=ticket_info)
             save_to_history(user_id, {"role": "assistant", "content": response}, needs_details=True, ticket_info=ticket_info)
             return jsonify({"response": response})
@@ -368,12 +369,12 @@ def chat():
                 # User wants to update details
                 updated_details = extract_user_details_from_text(query)
                 ticket_info = ticket_state["ticket_info"]
-                
+
                 # Update only provided fields
                 for key in ['first_name', 'last_name', 'address', 'contact_no']:
                     if key in updated_details:
                         ticket_info[key] = updated_details[key]
-                
+
                 response = f"I have your updated details as: First Name: {ticket_info['first_name']}, Last Name: {ticket_info['last_name']}, Address: {ticket_info['address']}, Contact Number: {ticket_info['contact_no']}. Please provide your preferred time for the service (e.g., 2026-04-25 10:00 AM). <needs_time>"
                 save_to_history(user_id, {"role": "user", "content": query}, needs_time=True, ticket_info=ticket_info)
                 save_to_history(user_id, {"role": "assistant", "content": response}, needs_time=True, ticket_info=ticket_info)
@@ -388,11 +389,10 @@ def chat():
                 scheduled_time = time_match.group(0).strip()
                 ticket_info = ticket_state["ticket_info"]
                 ticket_info["scheduled_time"] = scheduled_time
-                
+
                 # Generate issue description with LLM based on chat history
                 user_query_history = [msg["content"] for msg in chat_history.get(user_id, []) if msg.get("role") == "user"]
                 if user_query_history:
-                    # Get the last 3 user messages for context
                     recent_queries = user_query_history[-3:]
                     description_prompt = f"Based on these user messages: {', '.join(recent_queries)}, provide a 1-2 sentence description of their issue."
                     try:
@@ -404,12 +404,11 @@ def chat():
                             issue_description = description_response.content
                         else:
                             issue_description = description_response
-                        
-                        # Clean up the description - remove any think tags, quotation marks, extra spaces
+
+                        # Clean up the description
                         issue_description = re.sub(r'<think\b[^>]*>.*?</think>', '', issue_description, flags=re.DOTALL)
                         issue_description = issue_description.replace('"', '').strip()
-                        
-                        
+
                         ticket_info["issue_description"] = issue_description
                         logger.info(f"Generated issue description: {issue_description}")
                     except Exception as e:
@@ -418,7 +417,9 @@ def chat():
                 else:
                     ticket_info["issue_description"] = "Customer reported an issue with " + ticket_info["issue_title"].lower()
 
-                create_ticket_directly(user_id, ticket_info)
+                ticket_id = create_ticket_directly(user_id, ticket_info)
+                if not ticket_id:
+                    return jsonify({"error": "Ticket could not be created. Please try again."}), 500
                 response = (
                     f"Thank you! A ticket is being created. "
                     f"TICKET_DETAILS: First Name: {ticket_info['first_name']}, "
@@ -444,30 +445,37 @@ def chat():
         logger.error(f"Chat endpoint error: {str(e)}", exc_info=True)
         return jsonify({"error": f"Internal server error: {str(e)}"}), 500
 
-# History endpoint
-@app.route('/history', methods=['/GET'])
-@firebase_auth_required
+# History endpoint — fetches from Supabase
+@app.route('/history', methods=['GET'])
+@supabase_auth_required
 def get_history():
     try:
-        return jsonify({"history": chat_history.get(request.user["uid"], [])})
+        user_id = request.user.id
+        # Fetch chats for this user from Supabase
+        chat_response = supabase.table("chats").select("*, messages(*)").eq("user_id", user_id).order("updated_at", desc=True).execute()
+        chats = chat_response.data or []
+        return jsonify({"history": chats})
     except Exception as e:
         logger.error(f"Get history error: {str(e)}")
         return jsonify({"error": "Internal server error"}), 500
 
 # Endpoint to retrieve tickets
 @app.route('/get_tickets', methods=['GET'])
-@firebase_auth_required
+@supabase_auth_required
 def get_tickets():
     try:
-        user_id = request.user["uid"]
-        tickets_ref = db.collection("tickets").where("user_id", "==", user_id)
-        tickets = tickets_ref.stream()
-        ticket_list = [
-            {
-                "id": ticket.id,
-                **ticket.to_dict()
-            } for ticket in tickets
-        ]
+        user_id = request.user.id
+
+        # Check if admin
+        profile_response = supabase.table("profiles").select("role").eq("id", user_id).single().execute()
+        is_admin = profile_response.data and profile_response.data.get("role") == "admin"
+
+        if is_admin:
+            tickets_response = supabase.table("tickets").select("*").order("created_at", desc=True).execute()
+        else:
+            tickets_response = supabase.table("tickets").select("*").eq("user_id", user_id).order("created_at", desc=True).execute()
+
+        ticket_list = tickets_response.data or []
         return jsonify({"tickets": ticket_list})
     except Exception as e:
         logger.error(f"Get tickets error: {str(e)}")
@@ -476,9 +484,10 @@ def get_tickets():
 # Create ticket directly with provided details
 def create_ticket_directly(user_id, ticket_info):
     try:
-        user_ref = db.collection("chat_saves").document(user_id)
-        user_doc = user_ref.get()
-        
+        # Get profile for user_role
+        profile_response = supabase.table("profiles").select("role").eq("id", user_id).single().execute()
+        user_role = profile_response.data.get("role") if profile_response.data else None
+
         created_at = datetime.now()
         deadline = created_at + timedelta(hours=72)
 
@@ -493,22 +502,23 @@ def create_ticket_directly(user_id, ticket_info):
             "scheduled_time": ticket_info.get("scheduled_time", (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d %I:%M %p")),
             "status": "Open",
             "created_at": created_at.isoformat(),
-            "deadline": deadline.isoformat()
+            "deadline": deadline.isoformat(),
+            "user_role": user_role,
         }
-        
-        if user_doc.exists:
-            ticket_data["user_role"] = user_doc.to_dict().get("role")
-            
-        new_ticket = db.collection("tickets").add(ticket_data)
+
+        new_ticket = supabase.table("tickets").insert(ticket_data).execute()
         logger.info(f"Created ticket for user {user_id}: {ticket_data}")
-        
+
+        # Clear in-memory ticket state
         chat_history[user_id] = []
         if user_id in last_interaction:
             del last_interaction[user_id]
         if user_id in ticket_details:
             del ticket_details[user_id]
-            
-        return new_ticket[1].id
+
+        if new_ticket.data:
+            return new_ticket.data[0]["id"]
+        return None
     except Exception as e:
         logger.error(f"Error creating ticket for user {user_id}: {str(e)}")
         raise
@@ -516,16 +526,12 @@ def create_ticket_directly(user_id, ticket_info):
 # Background task to delete expired tickets
 def delete_expired_tickets():
     try:
-        now = datetime.now()
-        tickets_ref = db.collection("tickets")
-        tickets = tickets_ref.stream()
-        for ticket in tickets:
-            ticket_data = ticket.to_dict()
-            if "deadline" in ticket_data:
-                deadline = datetime.fromisoformat(ticket_data["deadline"])
-                if now > deadline:
-                    tickets_ref.document(ticket.id).delete()
-                    logger.info(f"Deleted expired ticket {ticket.id} for user {ticket_data['user_id']}")
+        now = datetime.now().isoformat()
+        tickets_response = supabase.table("tickets").select("id, deadline, user_id").lt("deadline", now).execute()
+        expired_tickets = tickets_response.data or []
+        for ticket in expired_tickets:
+            supabase.table("tickets").delete().eq("id", ticket["id"]).execute()
+            logger.info(f"Deleted expired ticket {ticket['id']} for user {ticket.get('user_id')}")
     except Exception as e:
         logger.error(f"Error deleting expired tickets: {str(e)}")
 
@@ -534,58 +540,94 @@ scheduler.add_job(delete_expired_tickets, 'interval', seconds=60)
 scheduler.start()
 
 @app.route('/api/update-ticket-status', methods=['POST'])
-@firebase_auth_required
+@supabase_auth_required
 def update_ticket_status():
     try:
         data = request.get_json()
         if not data or 'ticket_id' not in data or 'status' not in data:
             return jsonify({"error": "Missing required fields"}), 400
 
-        ticket_ref = db.collection("tickets").document(data['ticket_id'])
-        ticket_ref.update({
+        ticket_ref = supabase.table("tickets").update({
             "status": data['status'],
             "last_updated": datetime.now().isoformat()
-        })
+        }).eq("id", data['ticket_id'])
+        ticket_ref.execute()
 
         return jsonify({"message": "Ticket status updated successfully"})
     except Exception as e:
         logger.error(f"Error updating ticket status: {str(e)}")
         return jsonify({"error": "Failed to update ticket status"}), 500
 
-# Send email via SendBlue (Brevo)
+from email_templates import TEMPLATE_REGISTRY
+
+# Send email via Brevo
 @app.route('/api/send-email', methods=['POST'])
-@firebase_auth_required
+@supabase_auth_required
 def send_email():
     try:
         data = request.get_json()
         if not data:
             return jsonify({"error": "No data provided"}), 400
-        
+
         to_email = data.get("to_email")
         to_name = data.get("to_name", "")
         subject = data.get("subject", "Ticket Update")
         html_content = data.get("html_content", "")
         ticket_id = data.get("ticket_id")
-        
+        template_type = data.get("template_type", "")
+        customer_name = data.get("customer_name", "")
+        rejection_reason = data.get("rejection_reason", "")
+        resolution_notes = data.get("resolution_notes", "")
+
+        # Build ticket dict from provided fields for template rendering
+        ticket = {
+            "id": ticket_id,
+            "issue_title": data.get("issue_title", ""),
+            "issue_description": data.get("issue_description", ""),
+            "first_name": data.get("first_name", ""),
+            "last_name": data.get("last_name", ""),
+            "contact_no": data.get("contact_no", ""),
+            "scheduled_time": data.get("scheduled_time", ""),
+            "status": data.get("status", ""),
+        }
+
+        # If a template type is specified, generate HTML server-side from templates
+        if template_type and template_type in TEMPLATE_REGISTRY:
+            render_fn = TEMPLATE_REGISTRY[template_type]
+            if template_type == "rejection":
+                html_content = render_fn(ticket, customer_name or to_name, rejection_reason)
+            elif template_type == "resolution":
+                html_content = render_fn(ticket, customer_name or to_name, resolution_notes)
+            else:
+                html_content = render_fn(ticket, customer_name or to_name)
+            # Use a sensible default subject if none provided
+            subject_map = {
+                "approval": "Service Request Approved - V-Serve",
+                "rejection": "Service Request Update - V-Serve",
+                "creation": "Ticket Created Successfully - V-Serve",
+                "resolution": "Service Request Resolved - V-Serve",
+            }
+            subject = subject_map.get(template_type, subject)
+
         if not to_email or not html_content:
             return jsonify({"error": "Email and content are required"}), 400
-        
-        api_key = os.getenv("SENDBLUE_API_KEY") or os.getenv("Brevo_API_KEY")
+
+        api_key = os.getenv("BREVO_API_KEY") or os.getenv("SENDBLUE_API_KEY")
         if not api_key:
-            return jsonify({"error": "SendBlue API key not configured"}), 500
-        
-        # Prepare the SendBlue API request
+            return jsonify({"error": "Brevo API key not configured"}), 500
+
+        # Prepare the Brevo API request
         url = "https://api.brevo.com/v3/smtp/email"
         headers = {
             "accept": "application/json",
             "api-key": api_key,
             "content-type": "application/json"
         }
-        
+
         payload = {
             "sender": {
                 "name": "V-Serve Support",
-                "email": "mohammedalijaffari2005@gmail.com"
+                "email": "ushagpt1372@gmail.com"
             },
             "to": [
                 {
@@ -596,36 +638,230 @@ def send_email():
             "subject": subject,
             "htmlContent": html_content
         }
-        
+
         response = requests.post(url, json=payload, headers=headers)
-        
+
         if response.status_code in [200, 201]:
             # If email sent successfully and ticket_id provided, update ticket status
             if ticket_id:
                 try:
-                    ticket_ref = db.collection("tickets").document(ticket_id)
-                    ticket_ref.update({
+                    supabase.table("tickets").update({
                         "status": "Closed",
                         "last_updated": datetime.now().isoformat(),
                         "email_sent": True,
                         "email_sent_at": datetime.now().isoformat()
-                    })
+                    }).eq("id", ticket_id).execute()
                 except Exception as e:
                     logger.error(f"Error updating ticket after email: {str(e)}")
-            
+
             return jsonify({
                 "message": "Email sent successfully",
                 "response": response.json()
             })
         else:
-            logger.error(f"SendBlue API error: {response.status_code} - {response.text}")
+            logger.error(f"Brevo API error: {response.status_code} - {response.text}")
             return jsonify({
                 "error": f"Failed to send email: {response.json().get('message', 'Unknown error')}"
             }), response.status_code
-            
+
     except Exception as e:
         logger.error(f"Send email error: {str(e)}")
         return jsonify({"error": f"Internal server error: {str(e)}"}), 500
+
+# Get customer email by user ID (backend bypasses RLS via service role key)
+@app.route('/api/user-email/<user_id>', methods=['GET'])
+@supabase_auth_required
+def get_user_email(user_id):
+    try:
+        profile_response = supabase.table("profiles").select("email").eq("id", user_id).single().execute()
+        if profile_response.data and profile_response.data.get("email"):
+            return jsonify({"email": profile_response.data["email"]})
+        return jsonify({"error": "No email found for this user"}), 404
+    except Exception as e:
+        logger.error(f"Get user email error: {str(e)}")
+        return jsonify({"error": "Failed to fetch user email"}), 500
+
+
+# ---------------------------------------------------------------------------
+# Brevo email helper (shared by all email endpoints)
+# ---------------------------------------------------------------------------
+def _send_brevo_email(to_email: str, to_name: str, subject: str, html_content: str,
+                      ticket_id: str | None = None, update_status: str | None = None):
+    """Send an email via Brevo and optionally update the ticket status."""
+    api_key = os.getenv("BREVO_API_KEY") or os.getenv("SENDBLUE_API_KEY")
+    if not api_key:
+        return jsonify({"error": "Brevo API key not configured"}), 500
+
+    url = "https://api.brevo.com/v3/smtp/email"
+    headers = {
+        "accept": "application/json",
+        "api-key": api_key,
+        "content-type": "application/json",
+    }
+
+    payload = {
+        "sender": {
+            "name": "V-Serve Support",
+            "email": "ushagpt1372@gmail.com",
+        },
+        "to": [
+            {
+                "email": to_email,
+                "name": to_name,
+            }
+        ],
+        "subject": subject,
+        "htmlContent": html_content,
+    }
+
+    response = requests.post(url, json=payload, headers=headers)
+
+    if response.status_code in [200, 201]:
+        if ticket_id and update_status:
+            try:
+                supabase.table("tickets").update({
+                    "status": update_status,
+                    "last_updated": datetime.now().isoformat(),
+                    "email_sent": True,
+                    "email_sent_at": datetime.now().isoformat(),
+                }).eq("id", ticket_id).execute()
+            except Exception as e:
+                logger.error(f"Error updating ticket after email: {str(e)}")
+
+        return jsonify({
+            "message": "Email sent successfully",
+            "response": response.json(),
+        })
+    else:
+        logger.error(f"Brevo API error: {response.status_code} - {response.text}")
+        return jsonify({
+            "error": f"Failed to send email: {response.json().get('message', 'Unknown error')}"
+        }), response.status_code
+
+
+# Send ticket rejection email
+@app.route('/api/send-rejection-email', methods=['POST'])
+@supabase_auth_required
+def send_rejection_email():
+    try:
+        data = request.get_json()
+        if not data:
+            return jsonify({"error": "No data provided"}), 400
+
+        to_email = data.get("to_email")
+        to_name = data.get("to_name", "")
+        ticket_id = data.get("ticket_id")
+        rejection_reason = data.get("rejection_reason", "")
+
+        if not to_email:
+            return jsonify({"error": "Recipient email is required"}), 400
+
+        # Build ticket dict from provided fields
+        ticket = {
+            "id": ticket_id,
+            "issue_title": data.get("issue_title", ""),
+            "issue_description": data.get("issue_description", ""),
+            "first_name": data.get("first_name", ""),
+            "last_name": data.get("last_name", ""),
+            "contact_no": data.get("contact_no", ""),
+            "scheduled_time": data.get("scheduled_time", ""),
+            "status": data.get("status", "Rejected"),
+        }
+
+        from email_templates import render_rejection_email
+        html_content = render_rejection_email(
+            ticket, to_name, rejection_reason
+        )
+        subject = "Service Request Update - V-Serve"
+
+        return _send_brevo_email(
+            to_email, to_name, subject, html_content,
+            ticket_id=ticket_id, update_status="Closed"
+        )
+    except Exception as e:
+        logger.error(f"Send rejection email error: {str(e)}")
+        return jsonify({"error": f"Internal server error: {str(e)}"}), 500
+
+
+# Send ticket creation confirmation email
+@app.route('/api/send-creation-email', methods=['POST'])
+@supabase_auth_required
+def send_creation_email():
+    try:
+        data = request.get_json()
+        if not data:
+            return jsonify({"error": "No data provided"}), 400
+
+        to_email = data.get("to_email")
+        to_name = data.get("to_name", "")
+        ticket_id = data.get("ticket_id")
+
+        if not to_email:
+            return jsonify({"error": "Recipient email is required"}), 400
+
+        ticket = {
+            "id": ticket_id,
+            "issue_title": data.get("issue_title", ""),
+            "issue_description": data.get("issue_description", ""),
+            "first_name": data.get("first_name", ""),
+            "last_name": data.get("last_name", ""),
+            "contact_no": data.get("contact_no", ""),
+            "scheduled_time": data.get("scheduled_time", ""),
+            "status": data.get("status", "Open"),
+        }
+
+        from email_templates import render_creation_email
+        html_content = render_creation_email(ticket, to_name)
+        subject = "Ticket Created Successfully - V-Serve"
+
+        return _send_brevo_email(to_email, to_name, subject, html_content)
+    except Exception as e:
+        logger.error(f"Send creation email error: {str(e)}")
+        return jsonify({"error": f"Internal server error: {str(e)}"}), 500
+
+
+# Send ticket resolution email
+@app.route('/api/send-resolution-email', methods=['POST'])
+@supabase_auth_required
+def send_resolution_email():
+    try:
+        data = request.get_json()
+        if not data:
+            return jsonify({"error": "No data provided"}), 400
+
+        to_email = data.get("to_email")
+        to_name = data.get("to_name", "")
+        ticket_id = data.get("ticket_id")
+        resolution_notes = data.get("resolution_notes", "")
+
+        if not to_email:
+            return jsonify({"error": "Recipient email is required"}), 400
+
+        ticket = {
+            "id": ticket_id,
+            "issue_title": data.get("issue_title", ""),
+            "issue_description": data.get("issue_description", ""),
+            "first_name": data.get("first_name", ""),
+            "last_name": data.get("last_name", ""),
+            "contact_no": data.get("contact_no", ""),
+            "scheduled_time": data.get("scheduled_time", ""),
+            "status": data.get("status", "Closed"),
+        }
+
+        from email_templates import render_resolution_email
+        html_content = render_resolution_email(
+            ticket, to_name, resolution_notes
+        )
+        subject = "Service Request Resolved - V-Serve"
+
+        return _send_brevo_email(
+            to_email, to_name, subject, html_content,
+            ticket_id=ticket_id, update_status="Closed"
+        )
+    except Exception as e:
+        logger.error(f"Send resolution email error: {str(e)}")
+        return jsonify({"error": f"Internal server error: {str(e)}"}), 500
+
 
 if __name__ == "__main__":
     try:

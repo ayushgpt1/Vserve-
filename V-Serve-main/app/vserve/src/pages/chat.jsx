@@ -1,13 +1,11 @@
 import React, { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import axios from "axios";
-import { auth } from "../firebaseConfig";
-import { onAuthStateChanged, signOut } from "firebase/auth";
-import { doc, getDoc, updateDoc, arrayUnion, getFirestore, setDoc } from "firebase/firestore";
+import { supabase } from "../supabaseClient";
 import SpeechRecognition, { useSpeechRecognition } from 'react-speech-recognition';
 import "./chat.css";
 
-const db = getFirestore();
+const db = supabase;
 
 // ── DateTime Picker Component ──────────────────────────────────────────────
 const DateTimePicker = ({ onConfirm }) => {
@@ -114,6 +112,7 @@ const DateTimePicker = ({ onConfirm }) => {
 
 const Chat = () => {
   const [message, setMessage] = useState("");
+  const [inputFocused, setInputFocused] = useState(false);
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(false);
   const [chats, setChats] = useState([]);
@@ -122,7 +121,7 @@ const Chat = () => {
   const [editingChatId, setEditingChatId] = useState(null);
   const [newChatName, setNewChatName] = useState("");
   const [menuOpen, setMenuOpen] = useState(null);
-  const [showDatePicker, setShowDatePicker] = useState(false); // ← NEW
+  const [showDatePicker, setShowDatePicker] = useState(false);
   const menuRef = useRef(null);
   const navigate = useNavigate();
 
@@ -140,42 +139,75 @@ const Chat = () => {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
+  // Auth state + load user chats
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      if (!user) { navigate("/login"); return; }
-      setUserId(user.uid);
-      fetchChatHistory(user.uid);
+    const { data: authSubscription } = supabase.auth.onAuthStateChange(async (event, session) => {
+      if (!session?.user) {
+        navigate("/login");
+        return;
+      }
+      setUserId(session.user.id);
+      await fetchChatHistory(session.user.id);
     });
-    return () => unsubscribe();
+
+    // Check existing session
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (session?.user) {
+        setUserId(session.user.id);
+        fetchChatHistory(session.user.id);
+      } else {
+        navigate("/login");
+      }
+    });
+
+    return () => {
+      authSubscription?.subscription?.unsubscribe?.();
+    };
   }, [navigate]);
 
   const fetchChatHistory = async (uid) => {
     try {
-      const docRef = doc(db, "chat_saves", uid);
-      const docSnap = await getDoc(docRef);
-      if (docSnap.exists()) {
-        const userChats = Array.isArray(docSnap.data().chats) ? docSnap.data().chats : [];
-        setChats(userChats);
-        if (userChats.length > 0) {
-          setCurrentChatId(userChats[0].id);
-          setMessages(userChats[0].messages || []);
-        }
+      const { data: chatsData, error } = await supabase
+        .from("chats")
+        .select("*, messages(*)")
+        .eq("user_id", uid)
+        .order("updated_at", { ascending: false });
+
+      if (error) throw error;
+
+      const userChats = chatsData || [];
+      setChats(userChats);
+      if (userChats.length > 0) {
+        setCurrentChatId(userChats[0].chat_id);
+        setMessages(userChats[0].messages || []);
       }
-    } catch (error) { console.error("Error fetching chats:", error); }
+    } catch (error) {
+      console.error("Error fetching chats:", error);
+    }
   };
 
   const handleNewChat = async () => {
+    if (!userId) return;
+
     const newChatId = Date.now().toString();
     setCurrentChatId(newChatId);
     setMessages([]);
     setShowDatePicker(false);
+
     try {
-      const docRef = doc(db, "chat_saves", userId);
-      const docSnap = await getDoc(docRef);
-      if (!docSnap.exists()) await setDoc(docRef, { chats: [] });
-      await updateDoc(docRef, { chats: arrayUnion({ id: newChatId, title: "New Chat", messages: [] }) });
-      fetchChatHistory(userId);
-    } catch (error) { console.error("Error creating new chat:", error); }
+      const { error } = await supabase.from("chats").insert([
+        {
+          chat_id: newChatId,
+          user_id: userId,
+          title: "New Chat",
+        },
+      ]);
+
+      if (error) throw error;
+      await fetchChatHistory(userId);
+    } catch (error) {
+      console.error("Error creating new chat:", error);
+    }
   };
 
   // Core send — accepts an optional override string (used by date picker)
@@ -188,7 +220,8 @@ const Chat = () => {
     setShowDatePicker(false);
 
     try {
-      const token = await auth.currentUser?.getIdToken();
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token;
       if (!token) throw new Error("User not authenticated");
 
       const response = await axios.post(
@@ -212,23 +245,54 @@ const Chat = () => {
       const updatedMessages = [...messages, userMessage, botMessage];
       setMessages(updatedMessages);
 
-      // Persist to Firestore
-      const docRef = doc(db, "chat_saves", userId);
-      const docSnap = await getDoc(docRef);
-      const userChats = docSnap.exists() && Array.isArray(docSnap.data().chats) ? docSnap.data().chats : [];
-
-      let updatedChats;
-      if (!currentChatId) {
-        const chatId = Date.now().toString();
-        const newChat = { id: chatId, title: textToSend.slice(0, 20) || "Untitled Chat", messages: updatedMessages };
-        updatedChats = [...userChats, newChat];
+      // Persist to Supabase: ensure chat exists, then upsert messages
+      let chatId = currentChatId;
+      if (!chatId) {
+        chatId = Date.now().toString();
+        const { error: insertError } = await supabase.from("chats").insert([
+          {
+            chat_id: chatId,
+            user_id: userId,
+            title: textToSend.slice(0, 20) || "Untitled Chat",
+          },
+        ]);
+        if (insertError) throw insertError;
         setCurrentChatId(chatId);
-      } else {
-        updatedChats = userChats.map(c => c.id === currentChatId ? { ...c, messages: updatedMessages } : c);
       }
 
-      await updateDoc(docRef, { chats: updatedChats });
-      setChats(updatedChats);
+      // Upsert chat title/timestamp
+      await supabase
+        .from("chats")
+        .upsert({
+          chat_id: chatId,
+          user_id: userId,
+          title: textToSend.slice(0, 20) || "Untitled Chat",
+          updated_at: new Date().toISOString(),
+        });
+
+      // Insert messages
+      const messageRows = [
+        {
+          chat_id: chatId,
+          role: "user",
+          content: textToSend,
+        },
+        {
+          chat_id: chatId,
+          role: "assistant",
+          content: cleanBot,
+        },
+      ];
+      const { error: msgError } = await supabase.from("messages").insert(messageRows);
+      if (msgError) throw msgError;
+
+      setChats(prev =>
+        prev.map((c) =>
+          c.chat_id === chatId
+            ? { ...c, messages: updatedMessages, updated_at: new Date().toISOString() }
+            : c
+        )
+      );
       setMessage("");
     } catch (error) {
       console.error("Message send error:", error);
@@ -246,33 +310,31 @@ const Chat = () => {
 
   // Called by DateTimePicker when user confirms a date/time
   const handleDateTimeConfirm = (formatted) => {
-    setMessage(formatted);        // show it in the textarea briefly
-    sendMessage(formatted);       // send it immediately
+    setMessage(formatted);
+    sendMessage(formatted);
   };
 
   const handleSignOut = async () => {
-    try { await signOut(auth); navigate("/login"); }
+    try { await supabase.auth.signOut(); navigate("/login"); }
     catch (error) { console.error("Sign out failed:", error); }
   };
 
   const handleDeleteChat = async (chatId) => {
     try {
-      const docRef = doc(db, "chat_saves", userId);
-      const docSnap = await getDoc(docRef);
-      if (docSnap.exists()) {
-        const updatedChats = docSnap.data().chats.filter(c => c.id !== chatId);
-        await updateDoc(docRef, { chats: updatedChats });
-        setChats(updatedChats);
-        if (currentChatId === chatId) { setCurrentChatId(null); setMessages([]); }
-      }
-    } catch (error) { console.error("Error deleting chat:", error); }
+      await supabase.from("messages").delete().eq("chat_id", chatId);
+      await supabase.from("chats").delete().eq("chat_id", chatId);
+      setChats(prev => prev.filter(c => c.chat_id !== chatId));
+      if (currentChatId === chatId) { setCurrentChatId(null); setMessages([]); }
+    } catch (error) {
+      console.error("Error deleting chat:", error);
+    }
   };
 
   const handleEditChatName = (chatId, title) => { setEditingChatId(chatId); setNewChatName(title); setMenuOpen(null); };
 
   const saveChatName = async (chatId) => {
-    const updatedChats = chats.map(c => c.id === chatId ? { ...c, title: newChatName } : c);
-    await updateDoc(doc(db, "chat_saves", userId), { chats: updatedChats });
+    const updatedChats = chats.map(c => c.chat_id === chatId ? { ...c, title: newChatName } : c);
+    await supabase.from("chats").update({ title: newChatName }).eq("chat_id", chatId);
     setChats(updatedChats);
     setEditingChatId(null);
   };
@@ -297,22 +359,22 @@ const Chat = () => {
 
         <div className="chat-list">
           {chats.map((chat) => (
-            <div key={chat.id} className={`chat-item ${chat.id === currentChatId ? "active" : ""}`}>
-              {editingChatId === chat.id ? (
+            <div key={chat.chat_id} className={`chat-item ${chat.chat_id === currentChatId ? "active" : ""}`}>
+              {editingChatId === chat.chat_id ? (
                 <input type="text" value={newChatName} onChange={e => setNewChatName(e.target.value)}
-                  onBlur={() => saveChatName(chat.id)} onKeyDown={e => e.key === "Enter" && saveChatName(chat.id)}
+                  onBlur={() => saveChatName(chat.chat_id)} onKeyDown={e => e.key === "Enter" && saveChatName(chat.chat_id)}
                   autoFocus className="chat-input" />
               ) : (
-                <span onClick={() => { setCurrentChatId(chat.id); setMessages(chat.messages || []); setShowDatePicker(false); }}>
+                <span onClick={() => { setCurrentChatId(chat.chat_id); setMessages(chat.messages || []); setShowDatePicker(false); }}>
                   {chat.title}
                 </span>
               )}
               <div className="menu-container" ref={menuRef}>
-                <button className="menu-button" onClick={e => { e.stopPropagation(); setMenuOpen(menuOpen === chat.id ? null : chat.id); }}>⋮</button>
-                {menuOpen === chat.id && (
+                <button className="menu-button" onClick={e => { e.stopPropagation(); setMenuOpen(menuOpen === chat.chat_id ? null : chat.chat_id); }}>⋮</button>
+                {menuOpen === chat.chat_id && (
                   <div className="dropdown-menu">
-                    <button onClick={() => handleEditChatName(chat.id, chat.title)}>Rename</button>
-                    <button onClick={() => handleDeleteChat(chat.id)}>Delete</button>
+                    <button onClick={() => handleEditChatName(chat.chat_id, chat.title)}>Rename</button>
+                    <button onClick={() => handleDeleteChat(chat.chat_id)}>Delete</button>
                   </div>
                 )}
               </div>
@@ -328,7 +390,7 @@ const Chat = () => {
         <div className="messages">
           {messages.map((msg, index) => (
             <div key={index} className={msg.role === "user" ? "user-message" : "assistant-message"}>
-              {msg.text}
+              {msg.content || msg.text}
             </div>
           ))}
         </div>
@@ -337,27 +399,74 @@ const Chat = () => {
         {showDatePicker && <DateTimePicker onConfirm={handleDateTimeConfirm} />}
 
         <div className="input-container">
-          <textarea
-            value={message}
-            onChange={e => setMessage(e.target.value)}
-            onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); handleSendMessage(); } }}
-            placeholder="Type your message here..."
-            rows="1"
-          />
-          <button onClick={handleSendMessage} disabled={loading || !message.trim()}>⬆️</button>
-          <button onClick={toggleVoiceInput} disabled={loading}>
-            {listening ? (
-              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M12 1v22M17 5h-1.5a3.5 3.5 0 0 0 0 7H17a3.5 3.5 0 0 1 0 7h-1.5M7 5H5.5a3.5 3.5 0 0 0 0 7H7a3.5 3.5 0 0 1 0 7H5.5"/>
-              </svg>
-            ) : (
-              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
-                <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-                <line x1="12" y1="19" x2="12" y2="22"/>
-                <line x1="8" y1="22" x2="16" y2="22"/>
-              </svg>
-            )}
+          <div style={{ position: 'relative', flex: 1, display: 'flex', alignItems: 'center' }}>
+            <button
+              type="button"
+              onClick={toggleVoiceInput}
+              disabled={loading}
+              style={{
+                position: 'absolute',
+                left: '0.5rem',
+                zIndex: 10,
+                background: 'transparent',
+                border: `1px solid ${listening ? '#2563eb' : '#6b7280'}`,
+                borderRadius: '50%',
+                width: '32px',
+                height: '32px',
+                minWidth: '32px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: loading ? 'not-allowed' : 'pointer',
+                opacity: loading ? 0.4 : 1,
+                color: listening ? '#2563eb' : '#ec4899',
+                padding: 0,
+              }}
+            >
+              {listening ? (
+                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 1v22M17 5h-1.5a3.5 3.5 0 0 0 0 7H17a3.5 3.5 0 0 1 0 7h-1.5M7 5H5.5a3.5 3.5 0 0 0 0 7H7a3.5 3.5 0 0 1 0 7H5.5"/>
+                </svg>
+              ) : (
+                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                  <line x1="12" y1="19" x2="12" y2="22"/>
+                  <line x1="8" y1="22" x2="16" y2="22"/>
+                </svg>
+              )}
+            </button>
+            <textarea
+              style={{
+                flex: 1,
+                minHeight: '24px',
+                maxHeight: '120px',
+                background: 'transparent',
+                border: `1px solid ${inputFocused ? '#2563eb' : '#374151'}`,
+                borderRadius: '0.5rem',
+                outline: 'none',
+                color: '#f3f4f6',
+                fontSize: '0.875rem',
+                lineHeight: '1.5',
+                resize: 'none',
+                padding: '0.5rem 0.5rem 0.5rem 2.75rem',
+                width: '100%',
+                boxSizing: 'border-box',
+              }}
+              value={message}
+              onFocus={() => setInputFocused(true)}
+              onBlur={() => setInputFocused(false)}
+              onChange={e => setMessage(e.target.value)}
+              onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); handleSendMessage(); } }}
+              placeholder="Type your message here..."
+              rows="1"
+            />
+          </div>
+          <button onClick={handleSendMessage} disabled={loading || !message.trim()} style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', minHeight: '24px', width: '44px', minWidth: '44px' }}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="5" y1="12" x2="19" y2="12" />
+              <polyline points="12 5 19 12 12 19" />
+            </svg>
           </button>
         </div>
       </div>

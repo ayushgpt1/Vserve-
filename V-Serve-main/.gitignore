@@ -30,4 +30,4 @@ Thumbs.db
 .idea/
 
 # Secrets
-firebase-key.json
+.env.local

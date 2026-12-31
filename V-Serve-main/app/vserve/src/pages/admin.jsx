@@ -1,7 +1,5 @@
 import { useState, useEffect } from "react";
-import { db, auth } from "../firebaseConfig";
-import { collection, onSnapshot, doc, updateDoc } from "firebase/firestore";
-import { signOut } from "firebase/auth";
+import { supabase } from "../supabaseClient";
 import { FaUser, FaCalendarAlt, FaClock, FaTicketAlt, FaCheckCircle, FaExclamationTriangle, FaUserCircle, FaEnvelope } from "react-icons/fa";
 import EmailModal from "../components/EmailModal";
 import "./Admin.css";
@@ -14,19 +12,56 @@ export default function Admin() {
   const [selectedTicket, setSelectedTicket] = useState(null);
   const [showEmailModal, setShowEmailModal] = useState(false);
   const [emailModalTicket, setEmailModalTicket] = useState(null);
+  const [emailModalTemplate, setEmailModalTemplate] = useState("approval");
 
   useEffect(() => {
-    const unsubscribe = onSnapshot(collection(db, "tickets"), (snapshot) => {
-      const ticketList = snapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...doc.data(),
-      }));
-      setTickets(ticketList);
-      setLoading(false);
-    });
+    // Check if user is admin
+    supabase.auth.getSession().then(async ({ data: { session } }) => {
+      if (!session?.user) return;
 
-    return () => unsubscribe();
+      const { data: profile } = await supabase
+        .from("profiles")
+        .select("role")
+        .eq("id", session.user.id)
+        .single();
+
+      if (profile?.role !== "admin") {
+        // Redirect non-admins
+        window.location.href = "/chat";
+        return;
+      }
+
+      // Subscribe to tickets in real-time
+      const channel = supabase
+        .channel("tickets-changes")
+        .on("postgres_changes", { event: "*", schema: "public", table: "tickets" }, () => {
+          fetchTickets();
+        })
+        .subscribe();
+
+      fetchTickets();
+
+      return () => {
+        supabase.removeChannel(channel);
+      };
+    });
   }, []);
+
+  const fetchTickets = async () => {
+    try {
+      const { data, error } = await supabase
+        .from("tickets")
+        .select("*")
+        .order("created_at", { ascending: false });
+
+      if (error) throw error;
+      setTickets(data || []);
+      setLoading(false);
+    } catch (error) {
+      console.error("Error fetching tickets:", error);
+      setLoading(false);
+    }
+  };
 
   const filteredTickets = filter === "All" ? tickets : tickets.filter((t) => t.status === filter);
 
@@ -37,16 +72,11 @@ export default function Admin() {
 
   const getStatusBorderColor = (status) => {
     switch (status) {
-      case "Open":
-        return "#3b82f6";
-      case "In Progress":
-        return "#f59e0b";
-      case "Closed":
-        return "#10b981";
-      case "Overdue":
-        return "#ef4444";
-      default:
-        return "#6b7280";
+      case "Open": return "#3b82f6";
+      case "In Progress": return "#f59e0b";
+      case "Closed": return "#10b981";
+      case "Overdue": return "#ef4444";
+      default: return "#6b7280";
     }
   };
 
@@ -68,24 +98,20 @@ export default function Admin() {
   const handleApproveTicket = async (e, ticket) => {
     e.stopPropagation();
     setEmailModalTicket(ticket);
+    setEmailModalTemplate("approval");
     setShowEmailModal(true);
   };
 
-  const handleRejectTicket = async (e, ticketId) => {
+  const handleRejectTicket = async (e, ticket) => {
     e.stopPropagation();
-    try {
-      const ticketRef = doc(db, "tickets", ticketId);
-      await updateDoc(ticketRef, { status: "Closed", last_updated: new Date().toISOString() });
-      setSelectedTicket(null);
-    } catch (error) {
-      console.error("Error rejecting ticket:", error);
-      alert("Failed to reject ticket. Please try again.");
-    }
+    setEmailModalTicket(ticket);
+    setEmailModalTemplate("rejection");
+    setShowEmailModal(true);
   };
 
   const handleEmailSent = () => {
-    // Refresh tickets after email is sent
     setTickets([...tickets]);
+    fetchTickets();
   };
 
   if (loading) {
@@ -109,7 +135,7 @@ export default function Admin() {
         </div>
         <div className="nav-right">
           <div className="user-menu" onClick={() => setShowUserMenu(!showUserMenu)}>
-            <span className="user-email">{auth.currentUser?.email || "admin@example.com"}</span>
+            <span className="user-email">{/* email populated in modal if needed */}</span>
             <FaUserCircle className="avatar" />
             {showUserMenu && (
               <div className="user-dropdown">
@@ -118,7 +144,7 @@ export default function Admin() {
                   onClick={async (e) => {
                     e.stopPropagation();
                     try {
-                      await signOut(auth);
+                      await supabase.auth.signOut();
                       window.location.href = "/login";
                     } catch (error) {
                       console.error("Logout error:", error);
@@ -293,11 +319,12 @@ export default function Admin() {
       )}
 
       {/* Email Modal */}
-      <EmailModal 
-        isOpen={showEmailModal} 
-        onClose={() => { setShowEmailModal(false); setEmailModalTicket(null); }} 
+      <EmailModal
+        isOpen={showEmailModal}
+        onClose={() => { setShowEmailModal(false); setEmailModalTicket(null); setEmailModalTemplate("approval"); }}
         ticket={emailModalTicket}
         onSend={handleEmailSent}
+        templateType={emailModalTemplate}
       />
     </div>
   );

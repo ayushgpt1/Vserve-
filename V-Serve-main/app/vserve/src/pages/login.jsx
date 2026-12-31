@@ -1,16 +1,7 @@
 import React, { useState, useEffect } from "react";
-import { auth } from "../firebaseConfig";
-import {
-  signInWithPopup,
-  GoogleAuthProvider,
-  createUserWithEmailAndPassword,
-  signInWithEmailAndPassword,
-} from "firebase/auth";
+import { supabase } from "../supabaseClient";
 import { useNavigate } from "react-router-dom";
 import "./login.css";
-import { doc, setDoc, getDoc, getFirestore } from "firebase/firestore";
-
-const db = getFirestore();
 
 const Login = () => {
   const [isSignUp, setIsSignUp] = useState(false);
@@ -42,22 +33,16 @@ const Login = () => {
     try {
       setLoading(true);
       setError(null);
-      const provider = new GoogleAuthProvider();
-      const result = await signInWithPopup(auth, provider);
 
-      const userRef = doc(db, "chat_saves", result.user.uid);
-      const userSnap = await getDoc(userRef);
+      const { data, error: signInError } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: `${window.location.origin}/`
+        }
+      });
 
-      if (!userSnap.exists()) {
-        await setDoc(userRef, {
-          email: result.user.email,
-          role: "user",
-          createdAt: new Date(),
-        });
-      }
-
-      const userRole = (await getDoc(userRef)).data().role;
-      navigate(userRole === "admin" ? "/admin" : "/chat");
+      if (signInError) throw signInError;
+      // Supabase OAuth redirect handles the rest — user will be redirected back
     } catch (error) {
       setError(error.message);
     } finally {
@@ -97,7 +82,6 @@ const Login = () => {
         return;
       }
 
-      let userCredential;
       if (isSignUp) {
         if (password !== confirmPassword) {
           setError("Passwords do not match!");
@@ -110,41 +94,61 @@ const Login = () => {
           return;
         }
 
-        userCredential = await createUserWithEmailAndPassword(auth, email, password);
-        await setDoc(doc(db, "chat_saves", userCredential.user.uid), {
-          email: userCredential.user.email,
-          firstName: firstName,
-          lastName: lastName,
-          address: address,
-          contactNo: contactNo,
-          role: "user",
-          createdAt: new Date(),
+        // Sign up with Supabase Auth
+        const { data, error: signUpError } = await supabase.auth.signUp({
+          email,
+          password,
         });
+
+        if (signUpError) throw signUpError;
+
+        // Create profile in profiles table
+        if (data.user) {
+          const { error: profileError } = await supabase
+            .from("profiles")
+            .insert([
+              {
+                id: data.user.id,
+                email: data.user.email,
+                first_name: firstName,
+                last_name: lastName,
+                address: address,
+                contact_no: contactNo,
+                role: "user",
+              },
+            ]);
+
+          if (profileError) throw profileError;
+        }
       } else {
-        userCredential = await signInWithEmailAndPassword(auth, email, password);
+        // Sign in with Supabase Auth
+        const { data, error: signInError } = await supabase.auth.signInWithPassword({
+          email,
+          password,
+        });
+
+        if (signInError) throw signInError;
       }
 
-      const userDoc = await getDoc(doc(db, "chat_saves", userCredential.user.uid));
-      const userRole = userDoc.exists() ? userDoc.data().role : "user";
+      // Fetch profile to determine role
+      const { data: userData, error: userError } = await supabase.auth.getUser();
+      if (userError) throw userError;
 
+      const user = userData.user;
+      if (!user) throw new Error("No user found");
+
+      const { data: profile, error: profileError } = await supabase
+        .from("profiles")
+        .select("role")
+        .eq("id", user.id)
+        .single();
+
+      if (profileError) throw profileError;
+
+      const userRole = profile?.role || "user";
       navigate(userRole === "admin" ? "/admin" : "/chat");
     } catch (error) {
-      // Handle specific Firebase errors
-      if (error.code === 'auth/user-not-found') {
-        setError("No account found with this email. Please sign up first.");
-      } else if (error.code === 'auth/wrong-password') {
-        setError("Incorrect password. Please try again.");
-      } else if (error.code === 'auth/email-already-in-use') {
-        setError("An account with this email already exists. Please sign in instead.");
-      } else if (error.code === 'auth/weak-password') {
-        setError("Password is too weak. Please choose a stronger password.");
-      } else if (error.code === 'auth/invalid-email') {
-        setError("Invalid email format. Please enter a valid email address.");
-      } else if (error.code === 'auth/too-many-requests') {
-        setError("Too many failed attempts. Please try again later.");
-      } else {
-        setError(error.message || "An error occurred. Please try again.");
-      }
+      setError(error.message || "An error occurred. Please try again.");
     } finally {
       setLoading(false);
     }
@@ -166,7 +170,6 @@ const Login = () => {
           {loading && <p>Loading...</p>}
 
           <button className="google-btn" onClick={signInWithGoogle} disabled={loading}>
-            <img src="https://img.icons8.com/color/16/google-logo.png" alt="Google" />
             Sign in with Google
           </button>
 

@@ -94,6 +94,70 @@
   margin-bottom: 0;
 }
 
+/* Template selector */
+.template-selector {
+  margin-bottom: 1.5rem;
+}
+
+.template-selector label {
+  display: block;
+  margin-bottom: 8px;
+  font-weight: 600;
+  font-size: 13px;
+  color: #475569;
+}
+
+.template-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.template-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border: 1px solid #D3D8E0;
+  border-radius: 8px;
+  background: #ECEFCA;
+  color: #213448;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.template-option:hover {
+  border-color: #547792;
+  background: #D3D8E0;
+}
+
+.template-option.active {
+  background: #547792;
+  color: #ECEFCA;
+  border-color: #547792;
+}
+
+/* Email preview */
+.email-preview {
+  font-family: 'Courier New', Courier, monospace;
+  font-size: 13px;
+  line-height: 1.6;
+  background-color: #f8fafc !important;
+  border: 1px solid #e2e8f0;
+}
+
+/* Input and textarea background override for preview */
+.email-input, .email-textarea {
+  background-color: #ECEFCA;
+}
+
+.email-input-container {
+  position: relative;
+  width: 100%;
+}
+
 .email-field label {
   display: block;
   margin-bottom: 0.6rem;

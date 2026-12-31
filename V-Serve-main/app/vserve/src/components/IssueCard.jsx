@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
-import { doc, deleteDoc } from "firebase/firestore";
-import { db, auth } from "../firebaseConfig";
+import { supabase } from "../supabaseClient";
 import EmailModal from "./EmailModal";
 
 // Format date function
@@ -21,7 +20,7 @@ const formatRemainingTime = (deadline) => {
 
   const now = new Date();
   const deadlineDate = new Date(deadline);
-  const timeDiff = deadlineDate - now; // Difference in milliseconds
+  const timeDiff = deadlineDate - now;
 
   if (timeDiff <= 0) {
     return { text: "Overdue", isOverdue: true };
@@ -54,7 +53,7 @@ const IssueCard = ({ ticket, onDelete }) => {
   useEffect(() => {
     const interval = setInterval(() => {
       setRemainingTime(formatRemainingTime(ticket.deadline));
-    }, 60000); // Update every 60 seconds
+    }, 60000);
 
     return () => clearInterval(interval);
   }, [ticket.deadline]);
@@ -69,28 +68,23 @@ const IssueCard = ({ ticket, onDelete }) => {
 
   const handleDisapprove = async () => {
     if (!ticket.id || isDeleting) return;
-    
+
     // Check if user is authenticated
-    const currentUser = auth.currentUser;
-    if (!currentUser) {
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session) {
       alert("You must be logged in to delete tickets.");
       return;
     }
 
     setIsDeleting(true);
     try {
-      const ticketRef = doc(db, "tickets", ticket.id);
-      await deleteDoc(ticketRef);
+      await supabase.from("tickets").delete().eq("id", ticket.id);
       if (onDelete) {
         onDelete(ticket.id);
       }
     } catch (error) {
       console.error("Error deleting ticket:", error);
-      if (error.code === "permission-denied") {
-        alert("You don't have permission to delete this ticket. Only ticket owners and admins can delete tickets.");
-      } else {
-        alert("Failed to delete ticket. Please try again.");
-      }
+      alert("Failed to delete ticket. Please try again.");
     } finally {
       setIsDeleting(false);
     }
@@ -103,32 +97,32 @@ const IssueCard = ({ ticket, onDelete }) => {
   return (
     <>
       <div className="ticket-card">
-        <div 
+        <div
           className={`card-status-indicator ${
-            ticket.status === "Open" 
-              ? "status-indicator-open" 
+            ticket.status === "Open"
+              ? "status-indicator-open"
               : ticket.status === "In Progress"
                 ? "status-indicator-progress"
                 : "status-indicator-closed"
           }`}
         ></div>
-        
+
         <div className="card-header">
           <span className="ticket-date">{formatDate(ticket.created_at)}</span>
           <h3 className="ticket-title">{ticket.issue_title}</h3>
         </div>
-        
+
         <div className="card-content">
           <div className="ticket-field">
             <div className="field-label">Name:</div>
             <div className="field-content">{ticket.first_name || "Anonymous"}</div>
           </div>
-          
+
           <div className="ticket-field">
             <div className="field-label">Address:</div>
             <div className="field-content">{ticket.address || "Not provided"}</div>
           </div>
-          
+
           <div className="ticket-field">
             <div className="field-label">Issue:</div>
             <div className={`field-content expandable-content ${expanded ? 'expanded' : ''}`}>
@@ -140,14 +134,14 @@ const IssueCard = ({ ticket, onDelete }) => {
               </button>
             )}
           </div>
-          
+
           <div className="ticket-field">
             <div className="field-label">Status:</div>
             <div className="field-content">
               <span
                 className={`status-badge ${
-                  ticket.status === "Open" 
-                    ? "status-open" 
+                  ticket.status === "Open"
+                    ? "status-open"
                     : ticket.status === "In Progress"
                       ? "status-in-progress"
                       : "status-closed"
@@ -157,14 +151,14 @@ const IssueCard = ({ ticket, onDelete }) => {
               </span>
             </div>
           </div>
-          
+
           {ticket.scheduled_time && (
             <div className="ticket-field">
               <div className="field-label">Scheduled:</div>
               <div className="field-content">{ticket.scheduled_time}</div>
             </div>
           )}
-          
+
           <div className="ticket-field">
             <div className="field-label">Deadline:</div>
             <div className="field-content">
@@ -176,17 +170,17 @@ const IssueCard = ({ ticket, onDelete }) => {
             </div>
           </div>
         </div>
-        
+
         <div className="card-footer">
-          <button 
-            className="action-button approve-button" 
+          <button
+            className="action-button approve-button"
             onClick={handleApprove}
             disabled={isDeleting || ticket.status !== "Open"}
           >
             Approve
           </button>
-          <button 
-            className="action-button disapprove-button" 
+          <button
+            className="action-button disapprove-button"
             onClick={handleDisapprove}
             disabled={isDeleting}
           >
@@ -196,12 +190,11 @@ const IssueCard = ({ ticket, onDelete }) => {
       </div>
 
       {showEmailModal && (
-        <EmailModal 
+        <EmailModal
           isOpen={showEmailModal}
           onClose={handleModalClose}
           ticket={ticket}
           onSend={() => {
-            // After successful email, refresh tickets
             if (onDelete) {
               onDelete(ticket.id);
             }

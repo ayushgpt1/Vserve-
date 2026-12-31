@@ -3,11 +3,7 @@ import { BrowserRouter as Router, Routes, Route, Navigate } from "react-router-d
 import Login from "./pages/login";
 import Chat from "./pages/chat";
 import AdminPage from "./pages/admin";
-import { auth } from "./firebaseConfig";
-import { doc, getDoc, getFirestore } from "firebase/firestore";
-
-// Initialize Firestore
-const db = getFirestore();
+import { supabase } from "./supabaseClient";
 
 // ProtectedRoute component to handle role-based access
 const ProtectedRoute = ({ user, role, allowedRole, children }) => {
@@ -20,56 +16,85 @@ const ProtectedRoute = ({ user, role, allowedRole, children }) => {
   return children;
 };
 
+// Home page — redirect based on auth state
+const HomeRedirect = ({ user, role }) => {
+  if (!user) {
+    return <Navigate to="/login" replace />;
+  }
+  return <Navigate to={role === "admin" ? "/admin" : "/chat"} replace />;
+};
+
 function App() {
   const [user, setUser] = useState(null);
   const [role, setRole] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [initialized, setInitialized] = useState(false);
 
   useEffect(() => {
-    const unsubscribe = auth.onAuthStateChanged(async (currentUser) => {
+    let mounted = true;
+
+    const initAuth = async () => {
       try {
-        if (currentUser) {
-          setUser(currentUser);
-          const userDocRef = doc(db, "chat_saves", currentUser.uid);
-          const userDoc = await getDoc(userDocRef);
-          
-          if (userDoc.exists()) {
-            setRole(userDoc.data().role);
-          } else {
-            // Default to "user" if no document exists (consistent with Login)
-            setRole("user");
-          }
+        const { data: { session }, error: sessionError } = await supabase.auth.getSession();
+
+        if (sessionError) {
+          console.error("Session error:", sessionError);
+        }
+
+        if (session?.user) {
+          setUser(session.user);
+          // Fetch role from profiles table
+          const { data: profile } = await supabase
+            .from("profiles")
+            .select("role")
+            .eq("id", session.user.id)
+            .single();
+          setRole(profile?.role || "user");
         } else {
           setUser(null);
           setRole(null);
         }
       } catch (err) {
-        setError("Failed to fetch user role: " + err.message);
+        console.error("Auth init error:", err);
+        setUser(null);
+        setRole(null);
       } finally {
-        setLoading(false);
+        if (mounted) {
+          setInitialized(true);
+        }
+      }
+    };
+
+    initAuth();
+
+    // Listen for auth state changes (login, logout, OAuth callback)
+    const { data: authSubscription } = supabase.auth.onAuthStateChange(async (event, session) => {
+      console.log("Auth event:", event, session?.user?.email);
+
+      if (!mounted) return;
+
+      if (session?.user) {
+        setUser(session.user);
+        const { data: profile } = await supabase
+          .from("profiles")
+          .select("role")
+          .eq("id", session.user.id)
+          .single();
+        setRole(profile?.role || "user");
+      } else {
+        setUser(null);
+        setRole(null);
       }
     });
 
-    return () => unsubscribe();
+    return () => {
+      mounted = false;
+      authSubscription?.subscription?.unsubscribe?.();
+    };
   }, []);
 
-  if (loading) {
-    return (
-      <div style={{ display: "flex", justifyContent: "center", alignItems: "center", height: "100vh" }}>
-        Loading...
-      </div>
-    );
-  }
-
-  if (error) {
-    return (
-      <div style={{ padding: "2rem", color: "red" }}>
-        <h2>Error</h2>
-        <p>{error}</p>
-        <button onClick={() => window.location.reload()}>Retry</button>
-      </div>
-    );
+  // Show nothing while checking auth
+  if (!initialized) {
+    return null;
   }
 
   return (
@@ -80,9 +105,11 @@ function App() {
           path="/login"
           element={<Login />}
         />
+
+        {/* Home — redirects based on auth */}
         <Route
           path="/"
-          element={<Login />}
+          element={<HomeRedirect user={user} role={role} />}
         />
 
         {/* Protected Routes */}
@@ -103,7 +130,7 @@ function App() {
           }
         />
 
-        {/* Catch-all route */}
+        {/* Catch-all */}
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </Router>
